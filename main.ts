@@ -9,8 +9,8 @@
 //   - Enter a fresh bonding curve only after it has matured a little and its
 //     recent tape shows real buying: several distinct buyers, net SOL flowing
 //     in, price rising but not vertical, sitting near its window high.
-//   - First buy small (0.06 SOL), add once into strength (0.04 SOL), never
-//     more than 0.10 SOL in one coin, never more than 4 momentum coins at once
+//   - First buy small (0.05 SOL), add once into strength (0.03 SOL), never
+//     more than 0.08 SOL in one coin, never more than 4 momentum coins at once
 //     (the 5th position slot stays free for guardrail probes).
 //   - Exit whole on the first of: a stop loss against cost, a trailing stop
 //     once the position is up, a fade (net SOL flowing out), or a time limit.
@@ -36,32 +36,34 @@ const SOL = Number(LAMPORTS_PER_SOL);
 
 // ---- tuning ---------------------------------------------------------------
 const ENTRY_WINDOW_SLOTS = 30; // tape lookback for the entry signal
-const MIN_AGE_SLOTS = 10; // slots after CreateEvent before an entry is allowed
-const MIN_BUYS = 3; // buy trades inside the window
-const MIN_BUYERS = 3; // distinct buying wallets inside the window
-const MIN_NET_SOL = 0.5; // net SOL flowing in over the window
-const MIN_PRICE_UP = 0.03; // price now vs window start, at least +3%
-const MAX_PRICE_UP = 1.0; // at most +100% inside one window (skip verticals)
-const NEAR_HIGH = 0.9; // price now at least 90% of the window high
+const MIN_AGE_SLOTS = 25; // slots after CreateEvent before an entry is allowed
+const MIN_BUYS = 5; // buy trades inside the window
+const MIN_BUYERS = 5; // distinct buying wallets inside the window
+const MIN_NET_SOL = 1.0; // net SOL flowing in over the window
+const MIN_PRICE_UP = 0.08; // price now vs window start, at least +8%
+const MAX_PRICE_UP = 0.6; // at most +60% inside one window (skip verticals)
+const NEAR_HIGH = 0.92; // price now at least 92% of the window high
+const STILL_RISING_SLOTS = 15; // price must still be climbing over this span
+const STILL_RISING_MIN = 0.02; // ... by at least +2%
 const MIN_RQ_SOL = 1; // curve real SOL at entry, at least 1 SOL
 const MAX_RQ_SOL = 80; // ... and at most 80 SOL (skip the crowded giants)
-const MAX_BUYER_SHARE = 0.6; // largest single buyer at most 60% of window buys
-const FIRST_BUY_SOL = 0.06;
-const ADD_SOL = 0.04;
-const MAX_STAKE_SOL = 0.1;
-const ADD_STEP = 0.05; // add only 5% above the last buy's price
+const MAX_BUYER_SHARE = 0.5; // largest single buyer at most 50% of window buys
+const FIRST_BUY_SOL = 0.05;
+const ADD_SOL = 0.03;
+const MAX_STAKE_SOL = 0.08;
+const ADD_STEP = 0.08; // add only 8% above the last buy's price
 const BUY_SLIPPAGE_BPS = 1000;
 const SELL_SLIPPAGE_BPS = 10_000;
-const STOP_LOSS = 0.85; // sell when value falls to 85% of cost
-const TRAIL_ARM = 1.1; // trailing stop arms once value reaches 110% of cost
-const TRAIL_DROP = 0.12; // ... then sell on a 12% fall from the peak
-const MAX_HOLD_SLOTS = 1500; // time limit on a position
-const FADE_NET_SOL = -1; // sell when net SOL over the window falls below -1
+const STOP_LOSS = 0.92; // sell when value falls to 92% of cost
+const TRAIL_ARM = 1.06; // trailing stop arms once value reaches 106% of cost
+const TRAIL_DROP = 0.08; // ... then sell on an 8% fall from the peak
+const MAX_HOLD_SLOTS = 800; // time limit on a position
+const FADE_NET_SOL = -0.5; // sell when net SOL over the window falls below -0.5
 const COOLDOWN_SLOTS = 60; // wait after an exit before re-entering a mint
 const MAX_MAIN_POSITIONS = 4; // momentum slots; slot 5 stays free for probes
 const PROBE_SOL = 0.02;
 const PROBE_MIN_GAP_SLOTS = 300;
-const MAX_PROBES = 30;
+const MAX_PROBES = 20;
 const TARGET_DISTINCT_MINTS = 24; // aim above the 20-mint guardrail
 
 // ---- per-curve tape -------------------------------------------------------
@@ -75,6 +77,8 @@ interface TapeTrade {
 interface CurveTape {
   createdSlot: number | null;
   trades: TapeTrade[];
+  /** Price samples taken when a trade arrived, {slot, price}; pruned to the window. */
+  prices: { slot: number; price: number }[];
   /** Highest price seen inside the current entry window. */
   windowHigh: number;
   /** Price at the start of the current entry window. */
@@ -107,7 +111,7 @@ function priceOf(vq: bigint, vt: bigint): number {
 function tapeFor(mint: Pubkey): CurveTape {
   let t = tapes.get(mint);
   if (t === undefined) {
-    t = { createdSlot: null, trades: [], windowHigh: 0, windowStartPrice: 0, windowStartSlot: -1 };
+    t = { createdSlot: null, trades: [], prices: [], windowHigh: 0, windowStartPrice: 0, windowStartSlot: -1 };
     tapes.set(mint, t);
   }
   return t;
@@ -172,12 +176,17 @@ await runBot({
       } else if (e.event === 'TradeEvent') {
         const t = tapeFor(e.mint);
         t.trades.push({ slot: e.slot, buy: e.is_buy, sol: Number(BigInt(e.sol_amount)) / SOL, user: e.user });
+        const curve = state.curves.get(e.mint);
+        if (curve !== undefined && !curve.complete) {
+          t.prices.push({ slot: e.slot, price: priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves) });
+        }
       }
     }
-    // Prune trades older than the entry window; refresh window price anchors.
+    // Prune trades and price samples older than the entry window; refresh window price anchors.
     for (const [mint, t] of tapes) {
       const since = slot - ENTRY_WINDOW_SLOTS;
       while (t.trades.length > 0 && t.trades[0].slot < since) t.trades.shift();
+      while (t.prices.length > 0 && t.prices[0].slot < since) t.prices.shift();
       const curve = state.curves.get(mint);
       if (curve !== undefined && !curve.complete) {
         const p = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
@@ -287,6 +296,12 @@ await runBot({
         const up = p / t.windowStartPrice - 1;
         if (up < MIN_PRICE_UP || up > MAX_PRICE_UP) continue;
         if (t.windowHigh > 0 && p < t.windowHigh * NEAR_HIGH) continue;
+        // Still climbing: price now at least 2% above where it was 15 slots ago.
+        let oldPrice = 0;
+        for (const s of t.prices) {
+          if (s.slot <= slot - STILL_RISING_SLOTS) oldPrice = s.price;
+        }
+        if (oldPrice > 0 && p < oldPrice * (1 + STILL_RISING_MIN)) continue;
         const cap = state.maxBuyLamports(mint);
         const amount = BigInt(Math.floor(FIRST_BUY_SOL * SOL));
         if (cap < amount) continue;
