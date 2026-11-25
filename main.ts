@@ -36,12 +36,12 @@ const SOL = Number(LAMPORTS_PER_SOL);
 
 // ---- tuning ---------------------------------------------------------------
 const ENTRY_WINDOW_SLOTS = 30; // tape lookback for the entry signal
-const MIN_AGE_SLOTS = 25; // slots after CreateEvent before an entry is allowed
-const MIN_BUYS = 5; // buy trades inside the window
-const MIN_BUYERS = 5; // distinct buying wallets inside the window
-const MIN_NET_SOL = 1.0; // net SOL flowing in over the window
-const MIN_PRICE_UP = 0.08; // price now vs window start, at least +8%
-const MAX_PRICE_UP = 0.6; // at most +60% inside one window (skip verticals)
+const MIN_AGE_SLOTS = 8; // slots after CreateEvent before an entry is allowed
+const MIN_BUYS = 4; // buy trades inside the window
+const MIN_BUYERS = 4; // distinct buying wallets inside the window
+const MIN_NET_SOL = 0.5; // net SOL flowing in over the window
+const MIN_PRICE_UP = 0.04; // price now vs window start, at least +4%
+const MAX_PRICE_UP = 0.8; // at most +80% inside one window (skip verticals)
 const NEAR_HIGH = 0.92; // price now at least 92% of the window high
 const STILL_RISING_SLOTS = 15; // price must still be climbing over this span
 const STILL_RISING_MIN = 0.02; // ... by at least +2%
@@ -51,14 +51,15 @@ const MAX_BUYER_SHARE = 0.5; // largest single buyer at most 50% of window buys
 const FIRST_BUY_SOL = 0.05;
 const ADD_SOL = 0.03;
 const MAX_STAKE_SOL = 0.08;
-const ADD_STEP = 0.08; // add only 8% above the last buy's price
+const ADD_STEP = 0.1; // add only 10% above the last buy's price
 const BUY_SLIPPAGE_BPS = 1000;
 const SELL_SLIPPAGE_BPS = 10_000;
-const STOP_LOSS = 0.92; // sell when value falls to 92% of cost
-const TRAIL_ARM = 1.06; // trailing stop arms once value reaches 106% of cost
-const TRAIL_DROP = 0.08; // ... then sell on an 8% fall from the peak
-const MAX_HOLD_SLOTS = 800; // time limit on a position
-const FADE_NET_SOL = -0.5; // sell when net SOL over the window falls below -0.5
+const STOP_LOSS = 0.95; // sell when value falls to 95% of cost
+const TRAIL_ARM = 1.25; // trailing stop arms once value reaches 125% of cost
+const TRAIL_DROP = 0.15; // ... then sell on a 15% fall from the peak
+const MAX_HOLD_SLOTS = 4000; // time limit on a position
+const FADE_NET_SOL = -1.0; // sell when net SOL over the window falls below -1
+const RIDE_RQ_SOL = 30; // hold on (no trail/fade exit) once real SOL passes this: completion is near
 const COOLDOWN_SLOTS = 60; // wait after an exit before re-entering a mint
 const MAX_MAIN_POSITIONS = 4; // momentum slots; slot 5 stays free for probes
 const PROBE_SOL = 0.02;
@@ -230,11 +231,14 @@ await runBot({
       const t = tapes.get(mint);
       const stats = t === undefined ? null : windowStats(t, slot - ENTRY_WINDOW_SLOTS);
       const held = slot - book.entrySlot;
+      const curve = state.curves.get(mint);
+      const rqSol = curve === undefined ? 0 : Number(curve.real_quote_reserves) / SOL;
+      const riding = rqSol >= RIDE_RQ_SOL; // near completion: let it run
       let reason: string | null = null;
       if (ratio <= STOP_LOSS) reason = 'stop-loss';
-      else if (book.peakRatio >= TRAIL_ARM && ratio <= book.peakRatio * (1 - TRAIL_DROP)) reason = 'trailing-stop';
-      else if (stats !== null && stats.netSol <= FADE_NET_SOL) reason = 'fade';
-      else if (held >= MAX_HOLD_SLOTS && ratio < 1.05) reason = 'time-limit';
+      else if (!riding && book.peakRatio >= TRAIL_ARM && ratio <= book.peakRatio * (1 - TRAIL_DROP)) reason = 'trailing-stop';
+      else if (!riding && stats !== null && stats.netSol <= FADE_NET_SOL) reason = 'fade';
+      else if (held >= MAX_HOLD_SLOTS && ratio < 0.98) reason = 'time-limit';
       if (reason !== null) {
         orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: SELL_SLIPPAGE_BPS });
         books.delete(mint);
